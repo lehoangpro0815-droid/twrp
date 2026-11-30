@@ -5,7 +5,9 @@ on:
     inputs:
       macos_version:
         description: macOS release whose xnu to build (13.5 = xnu-8796 / iOS 16; 15.3 = xnu-11215 / iOS 18; 26.5 = xnu-12377 / iOS 26)
-        default: ""
+        type: choice
+        options: [auto, "13.5", "15.3", "26.5"]
+        default: auto
       kernel_config:
         description: RELEASE / DEVELOPMENT / DEBUG
         default: DEVELOPMENT
@@ -35,7 +37,7 @@ env:
   DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
   # herolte-ios26: xnu-12377.121.6 (macOS 26.5, iOS 26); herolte-ios18: xnu-11215 (macOS 15.3, iOS 18);
   # everything else xnu-8796 (13.5, iOS 16)
-  MACOS_VERSION: ${{ inputs.macos_version || (github.ref_name == 'herolte-ios26' && '26.5' || (github.ref_name == 'herolte-ios18' && '15.3' || '13.5')) }}
+  MACOS_VERSION: ${{ (inputs.macos_version == 'auto' || inputs.macos_version == '') && (github.ref_name == 'herolte-ios26' && '26.5' || (github.ref_name == 'herolte-ios18' && '15.3' || '13.5')) || inputs.macos_version }}
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
   MACHINE_CONFIG: ${{ inputs.machine_config || 'HEROLTE' }}
 
@@ -49,11 +51,18 @@ jobs:
       fail-fast: false
       matrix:
         # 26.x (xnu-12377): macos-26 with Xcode 26.1, as Bergamota and dxb's own CI build 26.5
-        runner: ${{ fromJSON(inputs.runner && format('["{0}"]', inputs.runner) || (startsWith(inputs.macos_version || (github.ref_name == 'herolte-ios26' && '26.5' || ''), '26.') && '["macos-26"]' || '["macos-15-intel"]')) }}
+        runner: ${{ fromJSON(inputs.runner && format('["{0}"]', inputs.runner) || (startsWith((inputs.macos_version == 'auto' || inputs.macos_version == '') && (github.ref_name == 'herolte-ios26' && '26.5' || '') || inputs.macos_version, '26.') && '["macos-26"]' || '["macos-15-intel"]')) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate macOS version
+        run: |
+          case "$MACOS_VERSION" in
+            13.5|15.3|26.*) echo "xnu for macOS $MACOS_VERSION" ;;
+            *) echo "::error title=Invalid macos_version::'$MACOS_VERSION' is not one this workflow builds: use 13.5 (iOS 16), 15.3 (iOS 18) or 26.5 (iOS 26)."; exit 1 ;;
+          esac
 
       - name: Fetch build script
         run: |
@@ -191,10 +200,17 @@ jobs:
           SDK=$(xcrun --sdk macosx --show-sdk-path)
           mkdir -p sdk-kernel-platform
           cp -R "$SDK/System/Library/Frameworks/Kernel.framework/Versions/A/PrivateHeaders/platform" sdk-kernel-platform/ || true
+          if [ ! -d dxb/xnu ]; then
+            echo "no xnu tree (the build stopped before fetching it)"
+            exit 0
+          fi
+          paths=(xnu)
+          [ -d dxb/build/xnu.obj ] && paths+=(build/xnu.obj)
+          [ -d dxb/fakeroot/usr/local/include ] && paths+=(fakeroot/usr/local/include)
           tar czf buildtree.tgz \
             --exclude='*.o' --exclude='*.cpo' --exclude='*.a' --exclude='*.dSYM' --exclude='*.unstripped' \
             --exclude='kernel.development.*' --exclude='.git' \
-            -C dxb build/xnu.obj fakeroot/usr/local/include xnu \
+            -C dxb "${paths[@]}" \
             -C .. sdk-kernel-platform
           ls -la buildtree.tgz
 
@@ -209,12 +225,19 @@ jobs:
         if: always()
         run: |
           mkdir -p out/kdk-libs
-          for lib in /Library/Developer/KDKs/*/System/Library/KernelSupport/lib*.a; do
+          # A runner without a matching KDK leaves the glob unexpanded, which used to create a literal
+          # "lib*.members.txt" file: upload-artifact rejects the '*' in a filename.
+          shopt -s nullglob
+          libs=(/Library/Developer/KDKs/*/System/Library/KernelSupport/lib*.a)
+          for lib in "${libs[@]}"; do
             b=$(basename "$lib" .a)
             ar t "$lib" > "out/kdk-libs/$b.members.txt" 2>&1 || true
             nm -m "$lib" > "out/kdk-libs/$b.nm.txt" 2>&1 || true
             lipo -info "$lib" >> out/kdk-libs/arch.txt 2>&1 || true
           done
+          if [ ${#libs[@]} -eq 0 ]; then
+            echo "no KDK support libraries on this runner" | tee out/kdk-libs/none.txt
+          fi
           ls -la out/kdk-libs
 
       - name: Collect
